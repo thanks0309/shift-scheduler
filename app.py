@@ -7,7 +7,7 @@ from ortools.sat.python import cp_model
 
 st.set_page_config(page_title="2027年1月 小夜班排班工具", layout="wide")
 st.title("2027年1月 小夜班排班工具（OR-Tools）")
-st.caption("自動辨識灰底假日與空白欄位，回填原 Excel「A」下方；同站 2–5 天（最佳 3–4 天）以軟限制最佳化。")
+st.caption("自動辨識灰底假日與空白欄位，回填原 Excel「A」下方；支援自訂人員各崗位月度目標總數。")
 
 STAFF_ORDER = ["興", "倢", "萍", "叡", "偉", "鳳", "靈", "霈", "儀", "庭", "菲"]
 WEEKDAY_STATIONS = ["ER", "S", "10F", "OPD", "助", "生化", "OPD2", "CBC"]
@@ -15,6 +15,9 @@ WEEKEND_STATIONS = ["ER", "S", "10F", "生化", "CBC"]
 FULL_STATIONS = ["ER", "S", "10F", "OPD", "助", "生化", "OPD2", "CBC"]
 SEVEN_FULL = ["興", "倢", "萍", "偉", "鳳", "儀", "庭"]
 STREAK_STAFF = [s for s in STAFF_ORDER if s not in ("霈", "菲")]
+
+SEVEN_TARGET_STATIONS = ["ER", "S", "10F", "OPD", "助", "生化"]
+LING_TARGET_STATIONS = ["ER", "S", "OPD", "OPD2"]
 
 ALLOWED_MAP = {
     "興": set(FULL_STATIONS),
@@ -36,6 +39,12 @@ with st.sidebar:
     max_opd_per_day = st.number_input("平日每日 OPD 上限（含菲）", min_value=1, max_value=5, value=3)
     fairness_delta = st.number_input("站點次數公平誤差（±次）", min_value=0, max_value=5, value=1)
     streak_weight = st.slider("同站 2–5 天（最佳 3–4 天）權重", min_value=0, max_value=200, value=60)
+    target_mode = st.radio(
+        "月度目標總數模式",
+        ["軟目標（盡量貼近，避免無解）", "硬限制（嚴格等於）"],
+        index=0,
+    )
+    target_weight = st.slider("目標總數貼近權重（軟目標時有效）", min_value=50, max_value=500, value=250)
     soft_demand = st.checkbox("人力不足時允許缺站（軟限制，避免無解）", value=True)
     solver_sec = st.slider("求解時間上限（秒）", min_value=5, max_value=120, value=30)
     extra_holidays = st.text_input("額外國定假日（逗號分隔，若灰底已標可留空）", value="")
@@ -131,6 +140,60 @@ def parse_workbook(file_bytes: bytes):
 
     return wb, ws, day_cols, staff_a_row, is_holiday, to_fill, fixed_station
 
+# === 新增：排班前可調整的月度目標總數表格 ===
+st.subheader("排班前可調整參數：各人員該月崗位目標總數（留白代表不額外指定）")
+
+col1, col2 = st.columns([2, 1])
+
+with col1:
+    st.markdown("**1. 興、倢、萍、偉、鳳、儀、庭（ER / S / 10F / OPD / 助 / 生化）**")
+    init_seven = pd.DataFrame(
+        {k: [None] * len(SEVEN_FULL) for k in SEVEN_TARGET_STATIONS},
+        index=SEVEN_FULL,
+    )
+    init_seven.index.name = "人員"
+    edited_seven = st.data_editor(
+        init_seven,
+        use_container_width=True,
+        num_rows="fixed",
+        column_config={
+            k: st.column_config.NumberColumn(k, min_value=0, max_value=31, step=1)
+            for k in SEVEN_TARGET_STATIONS
+        },
+        key="seven_targets",
+    )
+
+with col2:
+    st.markdown("**2. 靈（ER / S / OPD / OPD2）**")
+    init_ling = pd.DataFrame(
+        {k: [None] for k in LING_TARGET_STATIONS},
+        index=["靈"],
+    )
+    init_ling.index.name = "人員"
+    edited_ling = st.data_editor(
+        init_ling,
+        use_container_width=True,
+        num_rows="fixed",
+        column_config={
+            k: st.column_config.NumberColumn(k, min_value=0, max_value=31, step=1)
+            for k in LING_TARGET_STATIONS
+        },
+        key="ling_targets",
+    )
+
+def collect_custom_targets():
+    targets = {}
+    for s in SEVEN_FULL:
+        for k in SEVEN_TARGET_STATIONS:
+            val = edited_seven.loc[s, k]
+            if pd.notna(val):
+                targets[(s, k)] = int(val)
+    for k in LING_TARGET_STATIONS:
+        val = edited_ling.loc["靈", k]
+        if pd.notna(val):
+            targets[("靈", k)] = int(val)
+    return targets
+
 uploaded = st.file_uploader("上傳 2027年1月 預排班表（.xlsx）", type=["xlsx"])
 
 if uploaded is not None:
@@ -143,6 +206,7 @@ if uploaded is not None:
     )
 
     if st.button("執行 OR-Tools 排班", type="primary"):
+        custom_targets = collect_custom_targets()
         model = cp_model.CpModel()
         days = list(range(1, 32))
 
@@ -216,7 +280,19 @@ if uploaded is not None:
             if is_holiday[d] and to_fill["霈"][d]:
                 obj.append(-200 * x["霈", d, "CBC"])
 
-        # 7 位全能人員各站次數平均與 ±delta（用常數需求估算均值，避免 LinearExpr // int）
+        # 自訂月度目標總數（硬限制 or 軟目標）
+        strict_mode = target_mode.startswith("硬限制")
+        for (s, k), goal in custom_targets.items():
+            cnt_var = sum(x[s, d, k] for d in days)
+            if strict_mode:
+                model.Add(cnt_var == goal)
+            else:
+                diff = model.NewIntVar(0, 31, f"diff_{s}_{k}")
+                model.Add(diff >= cnt_var - goal)
+                model.Add(diff >= goal - cnt_var)
+                obj.append(int(target_weight) * diff)
+
+        # 7 位全能人員各站次數平均與 ±delta（針對尚未手動指定目標的格子）
         for k in FULL_STATIONS:
             counts = [sum(x[s, d, k] for d in days) for s in SEVEN_FULL]
             if k == "OPD":
@@ -229,6 +305,8 @@ if uploaded is not None:
             low = max(0, avg_floor - int(fairness_delta))
             high = avg_floor + 1 + int(fairness_delta)
             for idx, s in enumerate(SEVEN_FULL):
+                if (s, k) in custom_targets:
+                    continue
                 over = model.NewIntVar(0, 31, f"over_{s}_{k}")
                 under = model.NewIntVar(0, 31, f"under_{s}_{k}")
                 model.Add(counts[idx] - high <= over)
@@ -239,38 +317,28 @@ if uploaded is not None:
         if streak_weight > 0:
             for s in STREAK_STAFF:
                 for k in FULL_STATIONS:
-                    # 偵測連續區間起點（d=1 或前一天不在 k）
                     starts = {}
                     for d in days:
                         st_var = model.NewBoolVar(f"st_{s}_{d}_{k}")
                         if d == 1:
                             model.Add(st_var == x[s, 1, k])
                         else:
-                            # st_var >= x[s,d,k] - x[s,d-1,k]
                             model.Add(st_var >= x[s, d, k] - x[s, d - 1, k])
                             model.Add(st_var <= x[s, d, k])
                             model.Add(st_var <= 1 - x[s, d - 1, k] + st_var)
                         starts[d] = st_var
 
                     for d in days:
-                        # 若 d 開始同站段，計算接下來最多 5 天的長度
-                        seg_len = sum(
-                            x[s, t, k] for t in range(d, min(31, d + 5) + 1)
-                        )
-                        # 只在 starts[d] == 1 時懲罰過短（1天）或過長（>5天）
+                        seg_len = sum(x[s, t, k] for t in range(d, min(31, d + 5) + 1))
                         short_1 = model.NewBoolVar(f"short1_{s}_{d}_{k}")
                         short_2 = model.NewBoolVar(f"short2_{s}_{d}_{k}")
-                        long_6 = model.NewBoolVar(f"long6_{s}_{d}_{k}")
 
-                        # 1 天段（d 開始且 d+1 不在 k）
                         if d < 31:
                             model.Add(short_1 >= starts[d] - x[s, d + 1, k])
                             obj.append(int(streak_weight * 2.5) * short_1)
-                        # 2 天段（偏短，輕罰）
                         if d < 30:
                             model.Add(short_2 >= starts[d] + x[s, d + 1, k] - x[s, d + 2, k] - 1)
                             obj.append(int(streak_weight * 0.6) * short_2)
-                        # 超過 5 天同站（偏長，懲罰）
                         if d <= 26:
                             over_5 = model.NewIntVar(0, 6, f"over5_{s}_{d}_{k}")
                             model.Add(over_5 >= seg_len - 5 - 31 * (1 - starts[d]))
@@ -283,7 +351,7 @@ if uploaded is not None:
         status = solver.Solve(model)
 
         if status in (cp_model.OPTIMAL, cp_model.FEASIBLE):
-            st.success(f"排班完成（狀態：{solver.StatusName(status)}）")
+            st.success(f"排班完成（狀態：{solver.StatusName(status)}）｜套用自訂目標 {len(custom_targets)} 項")
 
             station_counts = {s: {k: 0 for k in FULL_STATIONS} for s in STAFF_ORDER}
             streak_records = []
@@ -306,7 +374,6 @@ if uploaded is not None:
                     rec[s] = assigned if assigned else (fixed_station[s][d] or "")
                 preview_rows.append(rec)
 
-            # 統計每位人員（排除 霈、菲）同站連續區間長度分佈
             for s in STREAK_STAFF:
                 runs = []
                 prev_k, cur_len = None, 0
@@ -374,4 +441,4 @@ if uploaded is not None:
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             )
         else:
-            st.error("目前條件無解（INFEASIBLE），請確認是否勾選「人力不足時允許缺站」。")
+            st.error("目前條件無解（INFEASIBLE）。若使用了「硬限制（嚴格等於）」，請改回「軟目標」或確認總數是否與當月需求及休假衝突。")
