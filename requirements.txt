@@ -1,2 +1,4 @@
-st.title("Hello Test")
-st.write("如果這行有出現，代表部署與連線都正常。")
+streamlit
+ortools
+pandas
+openpyxl
