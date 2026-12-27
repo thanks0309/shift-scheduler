@@ -227,7 +227,7 @@ if uploaded is not None:
             if is_holiday[d] and to_fill["霈"][d]:
                 obj.append(-200 * x["霈", d, "CBC"])
 
-        # 7 位全能人員各站次數平均與 ±delta
+    # 7 位全能人員各站次數平均與 ±delta
         for k in FULL_STATIONS:
             counts = [sum(x[s, d, k] for d in days) for s in SEVEN_FULL]
             total_k_month = sum(counts)
