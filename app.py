@@ -7,13 +7,14 @@ from ortools.sat.python import cp_model
 
 st.set_page_config(page_title="2027年1月 小夜班排班工具", layout="wide")
 st.title("2027年1月 小夜班排班工具（OR-Tools）")
-st.caption("自動辨識灰底假日與空白欄位，並將工作位填回原 Excel 的「A」下方（保留原格式與公式）。")
+st.caption("自動辨識灰底假日與空白欄位，回填原 Excel「A」下方；同站 2–5 天（最佳 3–4 天）以軟限制最佳化。")
 
 STAFF_ORDER = ["興", "倢", "萍", "叡", "偉", "鳳", "靈", "霈", "儀", "庭", "菲"]
 WEEKDAY_STATIONS = ["ER", "S", "10F", "OPD", "助", "生化", "OPD2", "CBC"]
 WEEKEND_STATIONS = ["ER", "S", "10F", "生化", "CBC"]
 FULL_STATIONS = ["ER", "S", "10F", "OPD", "助", "生化", "OPD2", "CBC"]
 SEVEN_FULL = ["興", "倢", "萍", "偉", "鳳", "儀", "庭"]
+STREAK_STAFF = [s for s in STAFF_ORDER if s not in ("霈", "菲")]
 
 ALLOWED_MAP = {
     "興": set(FULL_STATIONS),
@@ -26,7 +27,7 @@ ALLOWED_MAP = {
     "靈": {"ER", "S", "OPD", "OPD2"},
     "叡": {"ER", "S", "OPD", "生化", "OPD2"},
     "菲": {"OPD"},
-    "霈": {"ER", "S", "OPD", "助", "生化", "OPD2", "CBC"},  # CBC 僅限灰底假日/六日
+    "霈": {"ER", "S", "OPD", "助", "生化", "OPD2", "CBC"},
 }
 
 with st.sidebar:
@@ -34,8 +35,9 @@ with st.sidebar:
     max_consec_work = st.number_input("最長連續上班天數", min_value=1, max_value=12, value=12)
     max_opd_per_day = st.number_input("平日每日 OPD 上限（含菲）", min_value=1, max_value=5, value=3)
     fairness_delta = st.number_input("站點次數公平誤差（±次）", min_value=0, max_value=5, value=1)
+    streak_weight = st.slider("同站 2–5 天（最佳 3–4 天）權重", min_value=0, max_value=200, value=60)
     soft_demand = st.checkbox("人力不足時允許缺站（軟限制，避免無解）", value=True)
-    solver_sec = st.slider("求解時間上限（秒）", min_value=5, max_value=120, value=25)
+    solver_sec = st.slider("求解時間上限（秒）", min_value=5, max_value=120, value=30)
     extra_holidays = st.text_input("額外國定假日（逗號分隔，若灰底已標可留空）", value="")
 
 extra_holiday_set = {
@@ -43,7 +45,6 @@ extra_holiday_set = {
 }
 
 def is_gray_fill(cell) -> bool:
-    """偵測 Excel 儲存格是否為灰底色（假日標記）"""
     fill = cell.fill
     if not fill or fill.fill_type not in ("solid", "darkGray", "mediumGray", "lightGray"):
         return False
@@ -55,7 +56,6 @@ def is_gray_fill(cell) -> bool:
         if rgb in ("FFFFFF", "000000"):
             return False
         r, g, b = int(rgb[0:2], 16), int(rgb[2:4], 16), int(rgb[4:6], 16)
-        # R、G、B 接近且偏灰（非純白、非純黑）
         if max(r, g, b) - min(r, g, b) <= 25 and 120 <= r <= 240:
             return True
     if fg.type == "indexed" and fg.indexed in (22, 23, 55, 56):
@@ -68,7 +68,6 @@ def parse_workbook(file_bytes: bytes):
     wb = openpyxl.load_workbook(io.BytesIO(file_bytes))
     ws = wb.active
 
-    # 1. 尋找 1..31 日期欄位
     day_cols = {}
     for row_idx in range(1, 5):
         found = {}
@@ -84,7 +83,6 @@ def parse_workbook(file_bytes: bytes):
             day_cols = found
             break
 
-    # 2. 尋找每位員工的「A」所在列
     staff_a_row = {}
     for r in range(1, ws.max_row + 1):
         name = ws.cell(r, 1).value
@@ -97,7 +95,6 @@ def parse_workbook(file_bytes: bytes):
                         staff_a_row[name] = rr
                         break
 
-    # 3. 判斷每天是否為假日（六日 / 灰底色 / 手動補填）
     is_holiday = {}
     for d in range(1, 32):
         dt = date(2027, 1, d)
@@ -110,9 +107,6 @@ def parse_workbook(file_bytes: bytes):
                 gray_detected = True
         is_holiday[d] = weekend or gray_detected or (d in extra_holiday_set)
 
-    # 4. 判斷每位員工每天的狀態：
-    #    - to_fill[s][d]：A 下方一格為空白，需要填入工作位
-    #    - fixed_station[s][d]：A 下方已有字（如菲的 OPD），固定不動
     to_fill = {s: {d: False for d in range(1, 32)} for s in STAFF_ORDER}
     fixed_station = {s: {d: None for d in range(1, 32)} for s in STAFF_ORDER}
 
@@ -129,7 +123,6 @@ def parse_workbook(file_bytes: bytes):
 
             if a_val == "A":
                 if sub_val == "":
-                    # 菲是兼職，沒填 OPD 的日子不用上班
                     if s == "菲":
                         continue
                     to_fill[s][d] = True
@@ -165,10 +158,8 @@ if uploaded is not None:
                     x[s, d, k] = var
 
                     if fix is not None:
-                        # 已有預填工作位（如菲的 OPD）：固定不動
                         model.Add(var == (1 if k == fix else 0))
                     elif not to_fill[s][d]:
-                        # 非 A 或非空白（如休假、菲沒填 OPD）
                         model.Add(var == 0)
                     else:
                         allowed = (k in ALLOWED_MAP[s]) and (k in stations_today)
@@ -177,7 +168,6 @@ if uploaded is not None:
                         if not allowed:
                             model.Add(var == 0)
 
-                # 每人每天最多 1 個工作位
                 model.Add(sum(x[s, d, k] for k in FULL_STATIONS) <= 1)
 
         # 每日各站需求
@@ -217,7 +207,6 @@ if uploaded is not None:
                 ]
                 model.Add(sum(window) <= int(max_consec_work))
 
-        # 目標函數
         obj = list(missing_penalties)
 
         # 霈優先：平日「助」、灰底假日「CBC」
@@ -227,16 +216,15 @@ if uploaded is not None:
             if is_holiday[d] and to_fill["霈"][d]:
                 obj.append(-200 * x["霈", d, "CBC"])
 
-    # 7 位全能人員各站次數平均與 ±delta（用需求總量估算常數均值）
+        # 7 位全能人員各站次數平均與 ±delta（用常數需求估算均值，避免 LinearExpr // int）
         for k in FULL_STATIONS:
             counts = [sum(x[s, d, k] for d in days) for s in SEVEN_FULL]
             if k == "OPD":
                 est_total = sum(0 if is_holiday[d] else 1 for d in days)
             else:
-                req_days = (
-                    sum(1 for d in days if k in (WEEKEND_STATIONS if is_holiday[d] else WEEKDAY_STATIONS))
+                est_total = sum(
+                    1 for d in days if k in (WEEKEND_STATIONS if is_holiday[d] else WEEKDAY_STATIONS)
                 )
-                est_total = req_days
             avg_floor = est_total // len(SEVEN_FULL)
             low = max(0, avg_floor - int(fairness_delta))
             high = avg_floor + 1 + int(fairness_delta)
@@ -246,6 +234,47 @@ if uploaded is not None:
                 model.Add(counts[idx] - high <= over)
                 model.Add(low - counts[idx] <= under)
                 obj.append(20 * (over + under))
+
+        # 同站連續天數軟限制（排除 霈 與 菲）：希望 2~5 天，最佳 3~4 天
+        if streak_weight > 0:
+            for s in STREAK_STAFF:
+                for k in FULL_STATIONS:
+                    # 偵測連續區間起點（d=1 或前一天不在 k）
+                    starts = {}
+                    for d in days:
+                        st_var = model.NewBoolVar(f"st_{s}_{d}_{k}")
+                        if d == 1:
+                            model.Add(st_var == x[s, 1, k])
+                        else:
+                            # st_var >= x[s,d,k] - x[s,d-1,k]
+                            model.Add(st_var >= x[s, d, k] - x[s, d - 1, k])
+                            model.Add(st_var <= x[s, d, k])
+                            model.Add(st_var <= 1 - x[s, d - 1, k] + st_var)
+                        starts[d] = st_var
+
+                    for d in days:
+                        # 若 d 開始同站段，計算接下來最多 5 天的長度
+                        seg_len = sum(
+                            x[s, t, k] for t in range(d, min(31, d + 5) + 1)
+                        )
+                        # 只在 starts[d] == 1 時懲罰過短（1天）或過長（>5天）
+                        short_1 = model.NewBoolVar(f"short1_{s}_{d}_{k}")
+                        short_2 = model.NewBoolVar(f"short2_{s}_{d}_{k}")
+                        long_6 = model.NewBoolVar(f"long6_{s}_{d}_{k}")
+
+                        # 1 天段（d 開始且 d+1 不在 k）
+                        if d < 31:
+                            model.Add(short_1 >= starts[d] - x[s, d + 1, k])
+                            obj.append(int(streak_weight * 2.5) * short_1)
+                        # 2 天段（偏短，輕罰）
+                        if d < 30:
+                            model.Add(short_2 >= starts[d] + x[s, d + 1, k] - x[s, d + 2, k] - 1)
+                            obj.append(int(streak_weight * 0.6) * short_2)
+                        # 超過 5 天同站（偏長，懲罰）
+                        if d <= 26:
+                            over_5 = model.NewIntVar(0, 6, f"over5_{s}_{d}_{k}")
+                            model.Add(over_5 >= seg_len - 5 - 31 * (1 - starts[d]))
+                            obj.append(int(streak_weight * 1.2) * over_5)
 
         model.Minimize(sum(obj))
 
@@ -257,14 +286,11 @@ if uploaded is not None:
             st.success(f"排班完成（狀態：{solver.StatusName(status)}）")
 
             station_counts = {s: {k: 0 for k in FULL_STATIONS} for s in STAFF_ORDER}
+            streak_records = []
             preview_rows = []
 
             for d in days:
-                dt = date(2027, 1, d)
-                rec = {
-                    "日期": f"1/{d}",
-                    "屬性": "假日" if is_holiday[d] else "平日",
-                }
+                rec = {"日期": f"1/{d}", "屬性": "假日" if is_holiday[d] else "平日"}
                 c = day_cols.get(d)
                 for s in STAFF_ORDER:
                     assigned = ""
@@ -274,18 +300,46 @@ if uploaded is not None:
                             station_counts[s][k] += 1
                             break
 
-                    # 只回填原本是「A」且下方空白的格子，保留原格式與預填值
                     if s in staff_a_row and c and to_fill[s][d] and assigned:
                         ws.cell(staff_a_row[s] + 1, c).value = assigned
 
                     rec[s] = assigned if assigned else (fixed_station[s][d] or "")
                 preview_rows.append(rec)
 
+            # 統計每位人員（排除 霈、菲）同站連續區間長度分佈
+            for s in STREAK_STAFF:
+                runs = []
+                prev_k, cur_len = None, 0
+                for d in days:
+                    k = ""
+                    for cand in FULL_STATIONS:
+                        if solver.Value(x[s, d, cand]) == 1:
+                            k = cand
+                            break
+                    if k and k == prev_k:
+                        cur_len += 1
+                    else:
+                        if prev_k:
+                            runs.append(cur_len)
+                        prev_k = k
+                        cur_len = 1 if k else 0
+                if prev_k:
+                    runs.append(cur_len)
+                streak_records.append({
+                    "人員": s,
+                    "總段數": len(runs),
+                    "1天段": sum(1 for r in runs if r == 1),
+                    "2天段": sum(1 for r in runs if r == 2),
+                    "3-4天段(最佳)": sum(1 for r in runs if r in (3, 4)),
+                    "5天段": sum(1 for r in runs if r == 5),
+                    ">5天段": sum(1 for r in runs if r > 5),
+                })
+
             stats_df = pd.DataFrame.from_dict(station_counts, orient="index")
             stats_df.index.name = "人員"
             stats_df["合計"] = stats_df.sum(axis=1)
+            streak_df = pd.DataFrame(streak_records)
 
-            # 在原工作簿新增或更新「站點統計」工作表
             if "站點統計" in wb.sheetnames:
                 del wb["站點統計"]
             ws_stat = wb.create_sheet("站點統計")
@@ -293,11 +347,21 @@ if uploaded is not None:
             for s in STAFF_ORDER:
                 ws_stat.append([s] + [station_counts[s][k] for k in FULL_STATIONS] + [sum(station_counts[s].values())])
 
+            if "同站連續統計" in wb.sheetnames:
+                del wb["同站連續統計"]
+            ws_str = wb.create_sheet("同站連續統計")
+            ws_str.append(list(streak_df.columns))
+            for _, row in streak_df.iterrows():
+                ws_str.append(list(row.values))
+
             st.subheader("排班結果預覽")
             st.dataframe(pd.DataFrame(preview_rows), use_container_width=True)
 
             st.subheader("各站次數統計")
             st.dataframe(stats_df, use_container_width=True)
+
+            st.subheader("同站連續天數統計（排除 霈、菲）")
+            st.dataframe(streak_df, use_container_width=True)
 
             out = io.BytesIO()
             wb.save(out)
