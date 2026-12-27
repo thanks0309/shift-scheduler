@@ -227,11 +227,17 @@ if uploaded is not None:
             if is_holiday[d] and to_fill["霈"][d]:
                 obj.append(-200 * x["霈", d, "CBC"])
 
-    # 7 位全能人員各站次數平均與 ±delta
+    # 7 位全能人員各站次數平均與 ±delta（用需求總量估算常數均值）
         for k in FULL_STATIONS:
             counts = [sum(x[s, d, k] for d in days) for s in SEVEN_FULL]
-            total_k_month = sum(counts)
-            avg_floor = total_k_month // len(SEVEN_FULL)
+            if k == "OPD":
+                est_total = sum(0 if is_holiday[d] else 1 for d in days)
+            else:
+                req_days = (
+                    sum(1 for d in days if k in (WEEKEND_STATIONS if is_holiday[d] else WEEKDAY_STATIONS))
+                )
+                est_total = req_days
+            avg_floor = est_total // len(SEVEN_FULL)
             low = max(0, avg_floor - int(fairness_delta))
             high = avg_floor + 1 + int(fairness_delta)
             for idx, s in enumerate(SEVEN_FULL):
