@@ -7,7 +7,7 @@ from ortools.sat.python import cp_model
 
 st.set_page_config(page_title="2027年1月 小夜班排班工具", layout="wide")
 st.title("2027年1月 小夜班排班工具（OR-Tools）")
-st.caption("自動辨識灰底假日與空白欄位，回填原 Excel「A」下方；支援自訂人員各崗位月度目標總數。")
+st.caption("支援新人訓練保留位置、倢/霈師徒綁定、月度崗位區間（Min~Max），並回填原 Excel「A」下方。")
 
 STAFF_ORDER = ["興", "倢", "萍", "叡", "偉", "鳳", "靈", "霈", "儀", "庭", "菲"]
 WEEKDAY_STATIONS = ["ER", "S", "10F", "OPD", "助", "生化", "OPD2", "CBC"]
@@ -39,14 +39,21 @@ with st.sidebar:
     max_opd_per_day = st.number_input("平日每日 OPD 上限（含菲）", min_value=1, max_value=5, value=3)
     fairness_delta = st.number_input("站點次數公平誤差（±次）", min_value=0, max_value=5, value=1)
     streak_weight = st.slider("同站 2–5 天（最佳 3–4 天）權重", min_value=0, max_value=200, value=60)
-    target_mode = st.radio(
-        "月度目標總數模式",
-        ["軟目標（盡量貼近，避免無解）", "硬限制（嚴格等於）"],
+
+    st.divider()
+    st.subheader("師徒綁定設定（倢 × 霈）")
+    mentor_bonus = st.slider("同日上班且霈上「助」時，倢綁定「CBC」獎勵", min_value=0, max_value=1000, value=500)
+    mentor_strict = st.checkbox("強制綁定（若當天可行必排 CBC，可能增加無解風險）", value=False)
+
+    st.divider()
+    range_mode = st.radio(
+        "月度目標區間模式",
+        ["軟目標（盡量落在區間內，避免無解）", "硬限制（嚴格落在區間內）"],
         index=0,
     )
-    target_weight = st.slider("目標總數貼近權重（軟目標時有效）", min_value=50, max_value=500, value=250)
+    range_weight = st.slider("區間偏離懲罰權重（軟目標時有效）", min_value=50, max_value=500, value=250)
     soft_demand = st.checkbox("人力不足時允許缺站（軟限制，避免無解）", value=True)
-    solver_sec = st.slider("求解時間上限（秒）", min_value=5, max_value=120, value=30)
+    solver_sec = st.slider("求解時間上限（秒）", min_value=5, max_value=120, value=35)
     extra_holidays = st.text_input("額外國定假日（逗號分隔，若灰底已標可留空）", value="")
 
 extra_holiday_set = {
@@ -140,59 +147,99 @@ def parse_workbook(file_bytes: bytes):
 
     return wb, ws, day_cols, staff_a_row, is_holiday, to_fill, fixed_station
 
-# === 新增：排班前可調整的月度目標總數表格 ===
-st.subheader("排班前可調整參數：各人員該月崗位目標總數（留白代表不額外指定）")
+# === 1. 新人訓練 / 指定保留位置 ===
+st.subheader("1. 保留位置（新人訓練指定指派，空白列會自動忽略）")
+init_reserved = pd.DataFrame(
+    [
+        {"人員": "霈", "日期(1-31)": None, "工作位": None},
+        {"人員": "倢", "日期(1-31)": None, "工作位": None},
+        {"人員": "興", "日期(1-31)": None, "工作位": None},
+    ]
+)
+edited_reserved = st.data_editor(
+    init_reserved,
+    use_container_width=True,
+    num_rows="dynamic",
+    column_config={
+        "人員": st.column_config.SelectboxColumn("人員", options=STAFF_ORDER),
+        "日期(1-31)": st.column_config.NumberColumn("日期(1-31)", min_value=1, max_value=31, step=1),
+        "工作位": st.column_config.SelectboxColumn("工作位", options=FULL_STATIONS),
+    },
+    key="reserved_slots",
+)
+
+def collect_reserved_slots():
+    reserved = {}
+    for _, row in edited_reserved.iterrows():
+        s = row.get("人員")
+        d = row.get("日期(1-31)")
+        k = row.get("工作位")
+        if s in STAFF_ORDER and pd.notna(d) and k in FULL_STATIONS:
+            reserved[(str(s), int(d))] = str(k)
+    return reserved
+
+# === 2. 各人員該月崗位目標區間（Min ~ Max） ===
+st.subheader("2. 各人員該月崗位目標區間（Min ~ Max，留白代表不限該側）")
+
+def build_range_df(staff_list, station_list):
+    cols = {}
+    for k in station_list:
+        cols[f"{k}_min"] = [None] * len(staff_list)
+        cols[f"{k}_max"] = [None] * len(staff_list)
+    df = pd.DataFrame(cols, index=staff_list)
+    df.index.name = "人員"
+    return df
 
 col1, col2 = st.columns([2, 1])
 
 with col1:
-    st.markdown("**1. 興、倢、萍、偉、鳳、儀、庭（ER / S / 10F / OPD / 助 / 生化）**")
-    init_seven = pd.DataFrame(
-        {k: [None] * len(SEVEN_FULL) for k in SEVEN_TARGET_STATIONS},
-        index=SEVEN_FULL,
-    )
-    init_seven.index.name = "人員"
+    st.markdown("**興、倢、萍、偉、鳳、儀、庭（ER / S / 10F / OPD / 助 / 生化）**")
+    seven_df = build_range_df(SEVEN_FULL, SEVEN_TARGET_STATIONS)
     edited_seven = st.data_editor(
-        init_seven,
+        seven_df,
         use_container_width=True,
         num_rows="fixed",
         column_config={
-            k: st.column_config.NumberColumn(k, min_value=0, max_value=31, step=1)
-            for k in SEVEN_TARGET_STATIONS
+            col: st.column_config.NumberColumn(col, min_value=0, max_value=31, step=1)
+            for col in seven_df.columns
         },
-        key="seven_targets",
+        key="seven_ranges",
     )
 
 with col2:
-    st.markdown("**2. 靈（ER / S / OPD / OPD2）**")
-    init_ling = pd.DataFrame(
-        {k: [None] for k in LING_TARGET_STATIONS},
-        index=["靈"],
-    )
-    init_ling.index.name = "人員"
+    st.markdown("**靈（ER / S / OPD / OPD2）**")
+    ling_df = build_range_df(["靈"], LING_TARGET_STATIONS)
     edited_ling = st.data_editor(
-        init_ling,
+        ling_df,
         use_container_width=True,
         num_rows="fixed",
         column_config={
-            k: st.column_config.NumberColumn(k, min_value=0, max_value=31, step=1)
-            for k in LING_TARGET_STATIONS
+            col: st.column_config.NumberColumn(col, min_value=0, max_value=31, step=1)
+            for col in ling_df.columns
         },
-        key="ling_targets",
+        key="ling_ranges",
     )
 
-def collect_custom_targets():
-    targets = {}
+def collect_range_targets():
+    ranges = {}
     for s in SEVEN_FULL:
         for k in SEVEN_TARGET_STATIONS:
-            val = edited_seven.loc[s, k]
-            if pd.notna(val):
-                targets[(s, k)] = int(val)
+            mn = edited_seven.loc[s, f"{k}_min"]
+            mx = edited_seven.loc[s, f"{k}_max"]
+            if pd.notna(mn) or pd.notna(mx):
+                ranges[(s, k)] = (
+                    int(mn) if pd.notna(mn) else None,
+                    int(mx) if pd.notna(mx) else None,
+                )
     for k in LING_TARGET_STATIONS:
-        val = edited_ling.loc["靈", k]
-        if pd.notna(val):
-            targets[("靈", k)] = int(val)
-    return targets
+        mn = edited_ling.loc["靈", f"{k}_min"]
+        mx = edited_ling.loc["靈", f"{k}_max"]
+        if pd.notna(mn) or pd.notna(mx):
+            ranges[("靈", k)] = (
+                int(mn) if pd.notna(mn) else None,
+                int(mx) if pd.notna(mx) else None,
+            )
+    return ranges
 
 uploaded = st.file_uploader("上傳 2027年1月 預排班表（.xlsx）", type=["xlsx"])
 
@@ -206,7 +253,9 @@ if uploaded is not None:
     )
 
     if st.button("執行 OR-Tools 排班", type="primary"):
-        custom_targets = collect_custom_targets()
+        reserved_slots = collect_reserved_slots()
+        range_targets = collect_range_targets()
+
         model = cp_model.CpModel()
         days = list(range(1, 32))
 
@@ -216,6 +265,7 @@ if uploaded is not None:
                 hol = is_holiday[d]
                 stations_today = WEEKEND_STATIONS if hol else WEEKDAY_STATIONS
                 fix = fixed_station[s][d]
+                res_k = reserved_slots.get((s, d))
 
                 for k in FULL_STATIONS:
                     var = model.NewBoolVar(f"x_{s}_{d}_{k}")
@@ -223,6 +273,9 @@ if uploaded is not None:
 
                     if fix is not None:
                         model.Add(var == (1 if k == fix else 0))
+                    elif res_k is not None:
+                        # 新人訓練 / 保留位置鎖定
+                        model.Add(var == (1 if k == res_k else 0))
                     elif not to_fill[s][d]:
                         model.Add(var == 0)
                     else:
@@ -280,19 +333,53 @@ if uploaded is not None:
             if is_holiday[d] and to_fill["霈"][d]:
                 obj.append(-200 * x["霈", d, "CBC"])
 
-        # 自訂月度目標總數（硬限制 or 軟目標）
-        strict_mode = target_mode.startswith("硬限制")
-        for (s, k), goal in custom_targets.items():
-            cnt_var = sum(x[s, d, k] for d in days)
-            if strict_mode:
-                model.Add(cnt_var == goal)
-            else:
-                diff = model.NewIntVar(0, 31, f"diff_{s}_{k}")
-                model.Add(diff >= cnt_var - goal)
-                model.Add(diff >= goal - cnt_var)
-                obj.append(int(target_weight) * diff)
+        # 師徒綁定：倢與霈同日上班且霈上「助」時，倢優先/強制綁定「CBC」
+        for d in days:
+            pei_zhu = x["霈", d, "助"]
+            chie_cbc = x["倢", d, "CBC"]
+            both_work = model.NewBoolVar(f"both_work_{d}")
+            pei_work = sum(x["霈", d, k] for k in FULL_STATIONS)
+            chie_work = sum(x["倢", d, k] for k in FULL_STATIONS)
+            model.Add(both_work <= pei_work)
+            model.Add(both_work <= chie_work)
+            model.Add(both_work >= pei_work + chie_work - 1)
 
-        # 7 位全能人員各站次數平均與 ±delta（針對尚未手動指定目標的格子）
+            pair_active = model.NewBoolVar(f"pair_pei_zhu_chie_cbc_{d}")
+            model.Add(pair_active <= both_work)
+            model.Add(pair_active <= pei_zhu)
+            model.Add(pair_active <= chie_cbc)
+            model.Add(pair_active >= both_work + pei_zhu + chie_cbc - 2)
+
+            if mentor_strict:
+                # 若同日上班且霈上助，要求倢上 CBC（僅在非固定休假日）
+                cond_var = model.NewBoolVar(f"cond_mentor_{d}")
+                model.Add(cond_var <= both_work)
+                model.Add(cond_var <= pei_zhu)
+                model.Add(cond_var >= both_work + pei_zhu - 1)
+                model.Add(chie_cbc >= cond_var)
+            else:
+                obj.append(-int(mentor_bonus) * pair_active)
+
+        # 月度崗位目標區間（Min ~ Max）
+        strict_range = range_mode.startswith("硬限制")
+        for (s, k), (mn, mx) in range_targets.items():
+            cnt_var = sum(x[s, d, k] for d in days)
+            if strict_range:
+                if mn is not None:
+                    model.Add(cnt_var >= mn)
+                if mx is not None:
+                    model.Add(cnt_var <= mx)
+            else:
+                if mn is not None:
+                    under = model.NewIntVar(0, 31, f"under_r_{s}_{k}")
+                    model.Add(under >= mn - cnt_var)
+                    obj.append(int(range_weight) * under)
+                if mx is not None:
+                    over = model.NewIntVar(0, 31, f"over_r_{s}_{k}")
+                    model.Add(over >= cnt_var - mx)
+                    obj.append(int(range_weight) * over)
+
+        # 7 位全能人員各站次數平均與 ±delta（尚未設定區間者）
         for k in FULL_STATIONS:
             counts = [sum(x[s, d, k] for d in days) for s in SEVEN_FULL]
             if k == "OPD":
@@ -305,7 +392,7 @@ if uploaded is not None:
             low = max(0, avg_floor - int(fairness_delta))
             high = avg_floor + 1 + int(fairness_delta)
             for idx, s in enumerate(SEVEN_FULL):
-                if (s, k) in custom_targets:
+                if (s, k) in range_targets:
                     continue
                 over = model.NewIntVar(0, 31, f"over_{s}_{k}")
                 under = model.NewIntVar(0, 31, f"under_{s}_{k}")
@@ -351,15 +438,20 @@ if uploaded is not None:
         status = solver.Solve(model)
 
         if status in (cp_model.OPTIMAL, cp_model.FEASIBLE):
-            st.success(f"排班完成（狀態：{solver.StatusName(status)}）｜套用自訂目標 {len(custom_targets)} 項")
+            st.success(
+                f"排班完成（狀態：{solver.StatusName(status)}）｜"
+                f"保留位置 {len(reserved_slots)} 筆｜區間設定 {len(range_targets)} 項"
+            )
 
             station_counts = {s: {k: 0 for k in FULL_STATIONS} for s in STAFF_ORDER}
             streak_records = []
             preview_rows = []
+            mentor_match_days = []
 
             for d in days:
                 rec = {"日期": f"1/{d}", "屬性": "假日" if is_holiday[d] else "平日"}
                 c = day_cols.get(d)
+                day_assign = {}
                 for s in STAFF_ORDER:
                     assigned = ""
                     for k in FULL_STATIONS:
@@ -368,11 +460,17 @@ if uploaded is not None:
                             station_counts[s][k] += 1
                             break
 
+                    day_assign[s] = assigned
                     if s in staff_a_row and c and to_fill[s][d] and assigned:
                         ws.cell(staff_a_row[s] + 1, c).value = assigned
 
                     rec[s] = assigned if assigned else (fixed_station[s][d] or "")
                 preview_rows.append(rec)
+
+                if day_assign.get("霈") == "助" and day_assign.get("倢") == "CBC":
+                    mentor_match_days.append(d)
+
+            st.caption(f"倢/霈同日且「霈助＋倢CBC」命中天數：{len(mentor_match_days)} 天 {mentor_match_days}")
 
             for s in STREAK_STAFF:
                 runs = []
@@ -441,4 +539,4 @@ if uploaded is not None:
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             )
         else:
-            st.error("目前條件無解（INFEASIBLE）。若使用了「硬限制（嚴格等於）」，請改回「軟目標」或確認總數是否與當月需求及休假衝突。")
+            st.error("目前條件無解（INFEASIBLE）。建議切回「軟目標」、取消「強制綁定」或放寬區間。")
