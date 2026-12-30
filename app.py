@@ -7,7 +7,7 @@ from ortools.sat.python import cp_model
 
 st.set_page_config(page_title="2027年1月 小夜班排班工具", layout="wide")
 st.title("2027年1月 小夜班排班工具（OR-Tools）")
-st.caption("支援新人訓練保留位置、倢/霈師徒綁定、月度崗位區間（Min~Max），並回填原 Excel「A」下方。")
+st.caption("人工已預排的「A」下方工作位完全鎖定不動，AI 自動補齊其餘欠缺崗位並回填原 Excel。")
 
 STAFF_ORDER = ["興", "倢", "萍", "叡", "偉", "鳳", "靈", "霈", "儀", "庭", "菲"]
 WEEKDAY_STATIONS = ["ER", "S", "10F", "OPD", "助", "生化", "OPD2", "CBC"]
@@ -80,6 +80,17 @@ def is_gray_fill(cell) -> bool:
         return True
     return False
 
+def normalize_station_code(raw_val: str):
+    txt = raw_val.strip()
+    if not txt:
+        return None
+    upper = txt.upper()
+    if upper in FULL_STATIONS:
+        return upper
+    if txt in FULL_STATIONS:
+        return txt
+    return None
+
 def parse_workbook(file_bytes: bytes):
     wb = openpyxl.load_workbook(io.BytesIO(file_bytes))
     ws = wb.active
@@ -125,6 +136,8 @@ def parse_workbook(file_bytes: bytes):
 
     to_fill = {s: {d: False for d in range(1, 32)} for s in STAFF_ORDER}
     fixed_station = {s: {d: None for d in range(1, 32)} for s in STAFF_ORDER}
+    preassigned_count = 0
+    conflicts = []
 
     for s in STAFF_ORDER:
         if s not in staff_a_row:
@@ -136,16 +149,34 @@ def parse_workbook(file_bytes: bytes):
                 continue
             a_val = str(ws.cell(r, c).value or "").strip()
             sub_val = str(ws.cell(r + 1, c).value or "").strip()
+            station_code = normalize_station_code(sub_val)
 
-            if a_val == "A":
+            if station_code is not None:
+                fixed_station[s][d] = station_code
+                preassigned_count += 1
+                if is_holiday[d] and station_code in ("OPD", "OPD2"):
+                    conflicts.append(f"1/{d} {s} 預排 {station_code}（但當日為灰底假日/無門診）")
+            elif a_val == "A":
                 if sub_val == "":
                     if s == "菲":
                         continue
                     to_fill[s][d] = True
                 else:
                     fixed_station[s][d] = sub_val
+                    preassigned_count += 1
 
-    return wb, ws, day_cols, staff_a_row, is_holiday, to_fill, fixed_station
+    # 檢查同日非 OPD 站點是否被人工重複預排
+    for d in range(1, 32):
+        seen = {}
+        for s in STAFF_ORDER:
+            k = fixed_station[s][d]
+            if k and k != "OPD":
+                if k in seen:
+                    conflicts.append(f"1/{d} 崗位 {k} 同時被 {seen[k]} 與 {s} 人工預排")
+                else:
+                    seen[k] = s
+
+    return wb, ws, day_cols, staff_a_row, is_holiday, to_fill, fixed_station, preassigned_count, conflicts
 
 # === 1. 新人訓練 / 指定保留位置 ===
 st.subheader("1. 保留位置（新人訓練指定指派，空白列會自動忽略）")
@@ -245,12 +276,24 @@ uploaded = st.file_uploader("上傳 2027年1月 預排班表（.xlsx）", type=[
 
 if uploaded is not None:
     raw_bytes = uploaded.getvalue()
-    wb, ws, day_cols, staff_a_row, is_holiday, to_fill, fixed_station = parse_workbook(raw_bytes)
+    (
+        wb,
+        ws,
+        day_cols,
+        staff_a_row,
+        is_holiday,
+        to_fill,
+        fixed_station,
+        preassigned_count,
+        conflicts,
+    ) = parse_workbook(raw_bytes)
     holiday_list = [d for d in range(1, 32) if is_holiday[d]]
     st.info(
         f"已辨識 {len(staff_a_row)}/{len(STAFF_ORDER)} 位人員｜"
-        f"偵測到假日/灰底共 {len(holiday_list)} 天：{holiday_list}"
+        f"假日/灰底 {len(holiday_list)} 天｜已鎖定人工預排 {preassigned_count} 格"
     )
+    if conflicts:
+        st.warning("偵測到人工預排潛在衝突（將盡量保留原值，但可能影響最佳化）：\n- " + "\n- ".join(conflicts))
 
     if st.button("執行 OR-Tools 排班", type="primary"):
         reserved_slots = collect_reserved_slots()
@@ -272,9 +315,9 @@ if uploaded is not None:
                     x[s, d, k] = var
 
                     if fix is not None:
+                        # 人工已預排的工作位完全鎖定不動
                         model.Add(var == (1 if k == fix else 0))
                     elif res_k is not None:
-                        # 新人訓練 / 保留位置鎖定
                         model.Add(var == (1 if k == res_k else 0))
                     elif not to_fill[s][d]:
                         model.Add(var == 0)
@@ -287,11 +330,12 @@ if uploaded is not None:
 
                 model.Add(sum(x[s, d, k] for k in FULL_STATIONS) <= 1)
 
-        # 每日各站需求
+        # 每日各站需求（人工已預排的站點會直接計入 total_k，AI 自動補齊剩餘缺口）
         missing_penalties = []
         for d in days:
             hol = is_holiday[d]
             req_stations = WEEKEND_STATIONS if hol else WEEKDAY_STATIONS
+            fixed_today = [fixed_station[s][d] for s in STAFF_ORDER if fixed_station[s][d]]
             for k in FULL_STATIONS:
                 total_k = sum(x[s, d, k] for s in STAFF_ORDER)
                 if k == "OPD":
@@ -302,8 +346,9 @@ if uploaded is not None:
                             missing_penalties.append(1000 * miss)
                         else:
                             model.Add(total_k >= 1)
-                        model.Add(total_k <= int(max_opd_per_day))
-                    else:
+                        effective_max_opd = max(int(max_opd_per_day), fixed_today.count("OPD"))
+                        model.Add(total_k <= effective_max_opd)
+                    elif "OPD" not in fixed_today:
                         model.Add(total_k == 0)
                 elif k in req_stations:
                     if soft_demand:
@@ -312,7 +357,7 @@ if uploaded is not None:
                         missing_penalties.append(1000 * short)
                     else:
                         model.Add(total_k == 1)
-                else:
+                elif k not in fixed_today:
                     model.Add(total_k == 0)
 
         # 變形彈性工時：最長連續上班天數
@@ -351,7 +396,6 @@ if uploaded is not None:
             model.Add(pair_active >= both_work + pei_zhu + chie_cbc - 2)
 
             if mentor_strict:
-                # 若同日上班且霈上助，要求倢上 CBC（僅在非固定休假日）
                 cond_var = model.NewBoolVar(f"cond_mentor_{d}")
                 model.Add(cond_var <= both_work)
                 model.Add(cond_var <= pei_zhu)
@@ -379,7 +423,7 @@ if uploaded is not None:
                     model.Add(over >= cnt_var - mx)
                     obj.append(int(range_weight) * over)
 
-        # 7 位全能人員各站次數平均與 ±delta（尚未設定區間者）
+        # 7 位全能人員各站次數平均與 ±delta
         for k in FULL_STATIONS:
             counts = [sum(x[s, d, k] for d in days) for s in SEVEN_FULL]
             if k == "OPD":
@@ -400,7 +444,7 @@ if uploaded is not None:
                 model.Add(low - counts[idx] <= under)
                 obj.append(20 * (over + under))
 
-        # 同站連續天數軟限制（排除 霈 與 菲）：希望 2~5 天，最佳 3~4 天
+        # 同站連續天數軟限制（排除 霈 與 菲）
         if streak_weight > 0:
             for s in STREAK_STAFF:
                 for k in FULL_STATIONS:
@@ -440,7 +484,7 @@ if uploaded is not None:
         if status in (cp_model.OPTIMAL, cp_model.FEASIBLE):
             st.success(
                 f"排班完成（狀態：{solver.StatusName(status)}）｜"
-                f"保留位置 {len(reserved_slots)} 筆｜區間設定 {len(range_targets)} 項"
+                f"人工鎖定 {preassigned_count} 格｜保留位置 {len(reserved_slots)} 筆｜區間設定 {len(range_targets)} 項"
             )
 
             station_counts = {s: {k: 0 for k in FULL_STATIONS} for s in STAFF_ORDER}
@@ -461,6 +505,7 @@ if uploaded is not None:
                             break
 
                     day_assign[s] = assigned
+                    # 只在原本「A」下方為空白時才回填，人工已預排的格子不動
                     if s in staff_a_row and c and to_fill[s][d] and assigned:
                         ws.cell(staff_a_row[s] + 1, c).value = assigned
 
@@ -539,4 +584,4 @@ if uploaded is not None:
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             )
         else:
-            st.error("目前條件無解（INFEASIBLE）。建議切回「軟目標」、取消「強制綁定」或放寬區間。")
+            st.error("目前條件無解（INFEASIBLE）。建議確認人工預排是否有衝突、改回「軟目標」或勾選「允許缺站」。")
